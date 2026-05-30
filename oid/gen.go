@@ -1,4 +1,5 @@
 //go:build ignore
+// +build ignore
 
 // Generate the table of OID values
 // Run with 'go run gen.go'.
@@ -13,7 +14,6 @@ import (
 	"strings"
 
 	_ "github.com/lib/pq"
-	"github.com/lib/pq/internal/pqtest"
 )
 
 // OID represent a postgres Object Identifier Type.
@@ -28,13 +28,26 @@ func (o OID) Name() string {
 }
 
 func main() {
-	db, err := sql.Open("postgres", pqtest.DSN())
+	datname := os.Getenv("PGDATABASE")
+	sslmode := os.Getenv("PGSSLMODE")
+
+	if datname == "" {
+		os.Setenv("PGDATABASE", "pqgotest")
+	}
+
+	if sslmode == "" {
+		os.Setenv("PGSSLMODE", "disable")
+	}
+
+	db, err := sql.Open("postgres", "")
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer db.Close()
-
-	rows, err := db.Query(`select typname, oid from pg_type where oid < 10000 order by oid`)
+	rows, err := db.Query(`
+		SELECT typname, oid
+		FROM pg_type WHERE oid < 10000
+		ORDER BY oid;
+	`)
 	if err != nil {
 		log.Fatal(err)
 	}

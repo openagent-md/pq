@@ -1,20 +1,16 @@
 package pq
 
 import (
-	"crypto/rand"
 	"database/sql"
 	"database/sql/driver"
 	"errors"
 	"fmt"
 	"io"
-	"math/big"
-	"net"
+	"os"
 	"runtime"
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/lib/pq/internal/pqtest"
 )
 
 var errNilNotification = errors.New("nil notification")
@@ -33,6 +29,7 @@ func expectNotification(t *testing.T, ch <-chan *Notification, relname string, e
 		return fmt.Errorf("timeout")
 	}
 }
+
 func expectNoNotification(t *testing.T, ch <-chan *Notification) error {
 	select {
 	case n := <-ch:
@@ -41,6 +38,7 @@ func expectNoNotification(t *testing.T, ch <-chan *Notification) error {
 		return nil
 	}
 }
+
 func expectEvent(t *testing.T, eventch <-chan ListenerEventType, et ListenerEventType) error {
 	select {
 	case e := <-eventch:
@@ -52,6 +50,7 @@ func expectEvent(t *testing.T, eventch <-chan ListenerEventType, et ListenerEven
 		panic("expectEvent timeout")
 	}
 }
+
 func expectNoEvent(t *testing.T, eventch <-chan ListenerEventType) error {
 	select {
 	case e := <-eventch:
@@ -60,72 +59,90 @@ func expectNoEvent(t *testing.T, eventch <-chan ListenerEventType) error {
 		return nil
 	}
 }
+
 func newTestListenerConn(t *testing.T) (*ListenerConn, <-chan *Notification) {
-	t.Helper()
+	datname := os.Getenv("PGDATABASE")
+	sslmode := os.Getenv("PGSSLMODE")
 
-	ch := make(chan *Notification)
-	l, err := NewListenerConn("", ch)
+	if datname == "" {
+		os.Setenv("PGDATABASE", "pqgotest")
+	}
+
+	if sslmode == "" {
+		os.Setenv("PGSSLMODE", "disable")
+	}
+
+	notificationChan := make(chan *Notification)
+	l, err := NewListenerConn("", notificationChan)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return l, ch
-}
-func channelName() string {
-	b := []byte("pqtest")
-	sel := "abcdefghjkmnpqrstuvwxyz"
-	m := big.NewInt(int64(len(sel)))
-	for i := 0; i < 10; i++ {
-		n, _ := rand.Int(rand.Reader, m)
-		b = append(b, sel[n.Int64()])
-	}
-	return string(b)
+
+	return l, notificationChan
 }
 
-func TestListenerConnListen(t *testing.T) {
-	t.Parallel()
-	l, channel := newTestListenerConn(t)
+func TestNewListenerConn(t *testing.T) {
+	l, _ := newTestListenerConn(t)
+
 	defer l.Close()
-	db := pqtest.MustDB(t)
-	n := channelName()
+}
 
-	ok, err := l.Listen(n)
+func TestConnListen(t *testing.T) {
+	l, channel := newTestListenerConn(t)
+
+	defer l.Close()
+
+	db := openTestConn(t)
+	defer db.Close()
+
+	ok, err := l.Listen("notify_test")
 	if !ok || err != nil {
 		t.Fatal(err)
 	}
 
-	pqtest.Exec(t, db, "notify "+n)
+	_, err = db.Exec("NOTIFY notify_test")
+	if err != nil {
+		t.Fatal(err)
+	}
 
-	err = expectNotification(t, channel, n, "")
+	err = expectNotification(t, channel, "notify_test", "")
 	if err != nil {
 		t.Fatal(err)
 	}
 }
 
-func TestListenerConnUnlisten(t *testing.T) {
-	t.Parallel()
+func TestConnUnlisten(t *testing.T) {
 	l, channel := newTestListenerConn(t)
-	defer l.Close()
-	db := pqtest.MustDB(t)
-	n := channelName()
 
-	ok, err := l.Listen(n)
+	defer l.Close()
+
+	db := openTestConn(t)
+	defer db.Close()
+
+	ok, err := l.Listen("notify_test")
 	if !ok || err != nil {
 		t.Fatal(err)
 	}
 
-	pqtest.Exec(t, db, "notify "+n)
-
-	err = expectNotification(t, channel, n, "")
+	_, err = db.Exec("NOTIFY notify_test")
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	ok, err = l.Unlisten(n)
+	err = expectNotification(t, channel, "notify_test", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ok, err = l.Unlisten("notify_test")
 	if !ok || err != nil {
 		t.Fatal(err)
 	}
 
-	pqtest.Exec(t, db, "notify "+n)
+	_, err = db.Exec("NOTIFY notify_test")
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	err = expectNoNotification(t, channel)
 	if err != nil {
@@ -133,21 +150,25 @@ func TestListenerConnUnlisten(t *testing.T) {
 	}
 }
 
-func TestListenerConnUnlistenAll(t *testing.T) {
-	t.Parallel()
+func TestConnUnlistenAll(t *testing.T) {
 	l, channel := newTestListenerConn(t)
-	defer l.Close()
-	db := pqtest.MustDB(t)
-	n := channelName()
 
-	ok, err := l.Listen(n)
+	defer l.Close()
+
+	db := openTestConn(t)
+	defer db.Close()
+
+	ok, err := l.Listen("notify_test")
 	if !ok || err != nil {
 		t.Fatal(err)
 	}
 
-	pqtest.Exec(t, db, "notify "+n)
+	_, err = db.Exec("NOTIFY notify_test")
+	if err != nil {
+		t.Fatal(err)
+	}
 
-	err = expectNotification(t, channel, n, "")
+	err = expectNotification(t, channel, "notify_test", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -157,7 +178,10 @@ func TestListenerConnUnlistenAll(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	pqtest.Exec(t, db, "notify "+n)
+	_, err = db.Exec("NOTIFY notify_test")
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	err = expectNoNotification(t, channel)
 	if err != nil {
@@ -165,8 +189,7 @@ func TestListenerConnUnlistenAll(t *testing.T) {
 	}
 }
 
-func TestListenerConnClose(t *testing.T) {
-	t.Parallel()
+func TestConnClose(t *testing.T) {
 	l, _ := newTestListenerConn(t)
 	defer l.Close()
 
@@ -180,8 +203,7 @@ func TestListenerConnClose(t *testing.T) {
 	}
 }
 
-func TestListernerConnPing(t *testing.T) {
-	t.Parallel()
+func TestConnPing(t *testing.T) {
 	l, _ := newTestListenerConn(t)
 	defer l.Close()
 	err := l.Ping()
@@ -199,8 +221,7 @@ func TestListernerConnPing(t *testing.T) {
 }
 
 // Test for deadlock where a query fails while another one is queued
-func TestListenerConnExecDeadlock(t *testing.T) {
-	t.Parallel()
+func TestConnExecDeadlock(t *testing.T) {
 	l, _ := newTestListenerConn(t)
 	defer l.Close()
 
@@ -229,7 +250,6 @@ func TestListenerConnExecDeadlock(t *testing.T) {
 
 // Test for ListenerConn being closed while a slow query is executing
 func TestListenerConnCloseWhileQueryIsExecuting(t *testing.T) {
-	t.Parallel()
 	l, _ := newTestListenerConn(t)
 	defer l.Close()
 
@@ -260,21 +280,28 @@ func TestListenerConnCloseWhileQueryIsExecuting(t *testing.T) {
 	wg.Wait()
 }
 
-func TestListenerNotifyExtra(t *testing.T) {
-	t.Parallel()
+func TestNotifyExtra(t *testing.T) {
+	db := openTestConn(t)
+	defer db.Close()
+
+	if getServerVersion(t, db) < 90000 {
+		t.Skip("skipping NOTIFY payload test since the server does not appear to support it")
+	}
+
 	l, channel := newTestListenerConn(t)
 	defer l.Close()
-	db := pqtest.MustDB(t)
-	n := channelName()
 
-	ok, err := l.Listen(n)
+	ok, err := l.Listen("notify_test")
 	if !ok || err != nil {
 		t.Fatal(err)
 	}
 
-	pqtest.Exec(t, db, fmt.Sprintf("notify %s, 'something'", n))
+	_, err = db.Exec("NOTIFY notify_test, 'something'")
+	if err != nil {
+		t.Fatal(err)
+	}
 
-	err = expectNotification(t, channel, n, "something")
+	err = expectNotification(t, channel, "notify_test", "something")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -282,17 +309,24 @@ func TestListenerNotifyExtra(t *testing.T) {
 
 // create a new test listener and also set the timeouts
 func newTestListenerTimeout(t *testing.T, min time.Duration, max time.Duration) (*Listener, <-chan ListenerEventType) {
-	t.Helper()
+	datname := os.Getenv("PGDATABASE")
+	sslmode := os.Getenv("PGSSLMODE")
 
-	var (
-		ch = make(chan ListenerEventType, 16)
-		l  = NewListener("", min, max, func(t ListenerEventType, err error) { ch <- t })
-	)
-	err := expectEvent(t, ch, ListenerEventConnected)
+	if datname == "" {
+		os.Setenv("PGDATABASE", "pqgotest")
+	}
+
+	if sslmode == "" {
+		os.Setenv("PGSSLMODE", "disable")
+	}
+
+	eventch := make(chan ListenerEventType, 16)
+	l := NewListener("", min, max, func(t ListenerEventType, err error) { eventch <- t })
+	err := expectEvent(t, eventch, ListenerEventConnected)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return l, ch
+	return l, eventch
 }
 
 func newTestListener(t *testing.T) (*Listener, <-chan ListenerEventType) {
@@ -300,50 +334,59 @@ func newTestListener(t *testing.T) (*Listener, <-chan ListenerEventType) {
 }
 
 func TestListenerListen(t *testing.T) {
-	t.Parallel()
 	l, _ := newTestListener(t)
 	defer l.Close()
-	db := pqtest.MustDB(t)
-	n := channelName()
 
-	err := l.Listen(n)
+	db := openTestConn(t)
+	defer db.Close()
+
+	err := l.Listen("notify_listen_test")
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	pqtest.Exec(t, db, "notify "+n)
+	_, err = db.Exec("NOTIFY notify_listen_test")
+	if err != nil {
+		t.Fatal(err)
+	}
 
-	err = expectNotification(t, l.Notify, n, "")
+	err = expectNotification(t, l.Notify, "notify_listen_test", "")
 	if err != nil {
 		t.Fatal(err)
 	}
 }
 
 func TestListenerUnlisten(t *testing.T) {
-	t.Parallel()
 	l, _ := newTestListener(t)
 	defer l.Close()
-	db := pqtest.MustDB(t)
-	n := channelName()
 
-	err := l.Listen(n)
+	db := openTestConn(t)
+	defer db.Close()
+
+	err := l.Listen("notify_listen_test")
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	pqtest.Exec(t, db, "notify "+n)
-
-	err = l.Unlisten(n)
+	_, err = db.Exec("NOTIFY notify_listen_test")
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	err = expectNotification(t, l.Notify, n, "")
+	err = l.Unlisten("notify_listen_test")
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	pqtest.Exec(t, db, "notify "+n)
+	err = expectNotification(t, l.Notify, "notify_listen_test", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = db.Exec("NOTIFY notify_listen_test")
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	err = expectNoNotification(t, l.Notify)
 	if err != nil {
@@ -352,30 +395,36 @@ func TestListenerUnlisten(t *testing.T) {
 }
 
 func TestListenerUnlistenAll(t *testing.T) {
-	t.Parallel()
 	l, _ := newTestListener(t)
 	defer l.Close()
-	db := pqtest.MustDB(t)
-	n := channelName()
 
-	err := l.Listen(n)
+	db := openTestConn(t)
+	defer db.Close()
+
+	err := l.Listen("notify_listen_test")
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	pqtest.Exec(t, db, "notify "+n)
+	_, err = db.Exec("NOTIFY notify_listen_test")
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	err = l.UnlistenAll()
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	err = expectNotification(t, l.Notify, n, "")
+	err = expectNotification(t, l.Notify, "notify_listen_test", "")
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	pqtest.Exec(t, db, "notify "+n)
+	_, err = db.Exec("NOTIFY notify_listen_test")
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	err = expectNoNotification(t, l.Notify)
 	if err != nil {
@@ -384,20 +433,23 @@ func TestListenerUnlistenAll(t *testing.T) {
 }
 
 func TestListenerFailedQuery(t *testing.T) {
-	t.Parallel()
 	l, eventch := newTestListener(t)
 	defer l.Close()
-	db := pqtest.MustDB(t)
-	n := channelName()
 
-	err := l.Listen(n)
+	db := openTestConn(t)
+	defer db.Close()
+
+	err := l.Listen("notify_listen_test")
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	pqtest.Exec(t, db, "notify "+n)
+	_, err = db.Exec("NOTIFY notify_listen_test")
+	if err != nil {
+		t.Fatal(err)
+	}
 
-	err = expectNotification(t, l.Notify, n, "")
+	err = expectNotification(t, l.Notify, "notify_listen_test", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -417,29 +469,35 @@ func TestListenerFailedQuery(t *testing.T) {
 	}
 
 	// should still work
-	pqtest.Exec(t, db, "notify "+n)
+	_, err = db.Exec("NOTIFY notify_listen_test")
+	if err != nil {
+		t.Fatal(err)
+	}
 
-	err = expectNotification(t, l.Notify, n, "")
+	err = expectNotification(t, l.Notify, "notify_listen_test", "")
 	if err != nil {
 		t.Fatal(err)
 	}
 }
 
 func TestListenerReconnect(t *testing.T) {
-	t.Parallel()
 	l, eventch := newTestListenerTimeout(t, 20*time.Millisecond, time.Hour)
 	defer l.Close()
-	db := pqtest.MustDB(t)
-	n := channelName()
 
-	err := l.Listen(n)
+	db := openTestConn(t)
+	defer db.Close()
+
+	err := l.Listen("notify_listen_test")
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	pqtest.Exec(t, db, "notify "+n)
+	_, err = db.Exec("NOTIFY notify_listen_test")
+	if err != nil {
+		t.Fatal(err)
+	}
 
-	err = expectNotification(t, l.Notify, n, "")
+	err = expectNotification(t, l.Notify, "notify_listen_test", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -449,18 +507,8 @@ func TestListenerReconnect(t *testing.T) {
 	if ok {
 		t.Fatalf("could not kill the connection: %v", err)
 	}
-	if pqtest.Pgbouncer() {
-		if !pqtest.ErrorContains(err, "server conn crashed") {
-			t.Fatalf("unexpected error %T: %[1]s", err)
-		}
-	} else if pqtest.Pgpool() {
-		if !pqtest.ErrorContains(err, "unable to forward message to frontend") {
-			t.Fatalf("unexpected error %T: %[1]s", err)
-		}
-	} else {
-		if err != io.EOF {
-			t.Fatalf("unexpected error %T: %[1]s", err)
-		}
+	if err != io.EOF {
+		t.Fatalf("unexpected error %v", err)
 	}
 	err = expectEvent(t, eventch, ListenerEventDisconnected)
 	if err != nil {
@@ -472,7 +520,10 @@ func TestListenerReconnect(t *testing.T) {
 	}
 
 	// should still work
-	pqtest.Exec(t, db, "notify "+n)
+	_, err = db.Exec("NOTIFY notify_listen_test")
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	// should get nil after Reconnected
 	err = expectNotification(t, l.Notify, "", "")
@@ -480,14 +531,13 @@ func TestListenerReconnect(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	err = expectNotification(t, l.Notify, n, "")
+	err = expectNotification(t, l.Notify, "notify_listen_test", "")
 	if err != nil {
 		t.Fatal(err)
 	}
 }
 
 func TestListenerClose(t *testing.T) {
-	t.Parallel()
 	l, _ := newTestListenerTimeout(t, 20*time.Millisecond, time.Hour)
 	defer l.Close()
 
@@ -496,13 +546,12 @@ func TestListenerClose(t *testing.T) {
 		t.Fatal(err)
 	}
 	err = l.Close()
-	if err != net.ErrClosed {
-		t.Fatalf("expected net.ErrClosed; got %v", err)
+	if err != errListenerClosed {
+		t.Fatalf("expected errListenerClosed; got %v", err)
 	}
 }
 
 func TestListenerPing(t *testing.T) {
-	t.Parallel()
 	l, _ := newTestListenerTimeout(t, 20*time.Millisecond, time.Hour)
 	defer l.Close()
 
@@ -517,8 +566,8 @@ func TestListenerPing(t *testing.T) {
 	}
 
 	err = l.Ping()
-	if err != net.ErrClosed {
-		t.Fatalf("expected net.ErrClosed; got %v", err)
+	if err != errListenerClosed {
+		t.Fatalf("expected errListenerClosed; got %v", err)
 	}
 }
 
